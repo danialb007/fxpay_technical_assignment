@@ -1,5 +1,5 @@
 from django.core.exceptions import ObjectDoesNotExist
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import permissions, status, viewsets
@@ -53,13 +53,15 @@ class TransferView(viewsets.GenericViewSet):
     @extend_schema(request=TransferRequestSerializer)
     def create(self, request):
         """
-        Perform an internal transfer from authenticated user to another user.
-        Uses atomic transactions and idempotency to prevent race conditions.
+        Perform an internal transfer with atomic balance updates
+        and idempotency protection.
         """
         serializer = TransferRequestSerializer(data=request.data)
+
         if not serializer.is_valid():
             return Response(
-                {"error": "Invalid request data"}, status=status.HTTP_400_BAD_REQUEST
+                {"error": "Invalid request data"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         sender = request.user
@@ -76,126 +78,179 @@ class TransferView(viewsets.GenericViewSet):
 
         if amount <= 0:
             return Response(
-                {"error": "Amount must be positive"}, status=status.HTTP_400_BAD_REQUEST
+                {"error": "Amount must be positive"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         try:
             recipient = User.objects.get(id=recipient_id)
-        except ObjectDoesNotExist:
+        except User.DoesNotExist:
             return Response(
-                {"error": "Recipient user not found"}, status=status.HTTP_404_NOT_FOUND
+                {"error": "Recipient user not found"},
+                status=status.HTTP_404_NOT_FOUND,
             )
 
-        with transaction.atomic():
-            # Get idempotency key from header or request body
-            idempotency_key = request.headers.get("Idempotency-Key") or serializer.validated_data.get(
-                "external_id"
-            )
-            if idempotency_key:
-                try:
-                    # Try to find existing transaction with this idempotency key
-                    # Use select_for_update to prevent race conditions
-                    existing_transactions = Transaction.objects.select_for_update().filter(
-                        external_id=idempotency_key, type=TransactionType.TRANSFER
+        idempotency_key = request.headers.get(
+            "Idempotency-Key"
+        ) or serializer.validated_data.get("external_id")
+
+        # Generate a deterministic fingerprint for the request.
+        fingerprint_data = {
+            "sender_id": sender.id,
+            "recipient_id": recipient.id,
+            "amount": str(amount),
+            "currency": currency,
+        }
+
+        fingerprint = generate_signature(fingerprint_data)
+
+        try:
+            with transaction.atomic():
+                # Initial idempotency check
+                if idempotency_key:
+                    existing_response = self.get_idempotent_response(
+                        idempotency_key,
+                        fingerprint,
                     )
-                    if existing_transactions.exists():
-                        existing_transaction = existing_transactions.first()
-                        if existing_transaction.is_terminal():
-                            return Response(
-                                TransactionSerializer(existing_transaction).data,
-                                status=status.HTTP_200_OK,
-                            )
-                        else:
-                            # Transaction is in progress, return conflict
-                            return Response(
-                                {"error": "Transfer already in progress"},
-                                status=status.HTTP_409_CONFLICT,
-                            )
-                except Exception as e:
-                    # Log the error for debugging
-                    import logging
 
-                    logger = logging.getLogger(__name__)
-                    logger.error(f"Error checking idempotency key {idempotency_key}: {e}")
-                    # Continue with transaction creation if there's an error
-                    pass
-            # Lock wallets in consistent order to prevent deadlocks
-            # Sort IDs to ensure consistent locking order
-            sender_id = sender.id
-            recipient_id_for_lock = recipient.id
+                    if existing_response:
+                        return existing_response
 
-            if sender_id > recipient_id_for_lock:
-                sender_id, recipient_id_for_lock = recipient_id_for_lock, sender_id
+                # Lock wallets in consistent order.
+                # Preserve the actual sender/recipient roles.
+                wallets = {}
 
-            # Lock both wallets (use_lock does select_for_update() which reads a row with a lock)
-            sender_wallet = Wallet.objects.from_user(
-                user_id=sender_id, currency=currency, use_lock=True
-            )
-            recipient_wallet = Wallet.objects.from_user(
-                user_id=recipient_id_for_lock, currency=currency, use_lock=True
-            )
+                for user_id in sorted([sender.id, recipient.id]):
+                    wallets[user_id] = Wallet.objects.from_user(
+                        user_id=user_id,
+                        currency=currency,
+                        use_lock=True,
+                    )
 
-            # Check balance
-            if sender_wallet.available_balance < amount:
-                return Response(
-                    {"error": "Insufficient balance"},
-                    status=status.HTTP_400_BAD_REQUEST,
+                sender_wallet = wallets[sender.id]
+                recipient_wallet = wallets[recipient.id]
+
+                # Check idempotency again after acquiring wallet locks.
+                if idempotency_key:
+                    existing_response = self.get_idempotent_response(
+                        idempotency_key,
+                        fingerprint,
+                    )
+
+                    if existing_response:
+                        return existing_response
+
+                # Check sender balance
+                if sender_wallet.available_balance < amount:
+                    return Response(
+                        {"error": "Insufficient balance"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # Create primary debit transaction
+                debit_transaction = Transaction.objects.create(
+                    type=TransactionType.TRANSFER,
+                    status=TransactionStatus.PENDING,
+                    amount=amount,
+                    currency=currency,
+                    external_id=idempotency_key,
+                    request_fingerprint=fingerprint if idempotency_key else None,
                 )
 
-            # Create debit transaction
-            debit_transaction = Transaction.objects.create(
-                type=TransactionType.TRANSFER,
-                status=TransactionStatus.PENDING,
-                amount=amount,
-                currency=currency,
-                external_id=idempotency_key,  # Store idempotency key
-            )
+                # Create counterpart credit transaction
+                credit_transaction = Transaction.objects.create(
+                    type=TransactionType.TRANSFER,
+                    status=TransactionStatus.PENDING,
+                    amount=amount,
+                    currency=currency,
+                    external_id=None,
+                    related_transaction_id=debit_transaction,
+                )
 
-            # Create credit transaction
-            credit_transaction = Transaction.objects.create(
-                type=TransactionType.TRANSFER,
-                status=TransactionStatus.PENDING,
-                amount=amount,
-                currency=currency,
-                external_id=idempotency_key,  # Same idempotency key
-                related_transaction_id=debit_transaction,
-            )
+                # Create debit ledger entry
+                balance_after_debit = sender_wallet.available_balance - amount
 
-            # Create ledger entries for debit (sender)
-            balance_after_debit = sender_wallet.available_balance - amount
-            LedgerEntry.objects.create(
-                wallet=sender_wallet,
-                transaction=debit_transaction,
-                amount=-amount,
-                type="debit",
-                balance_after=balance_after_debit,
-            )
+                LedgerEntry.objects.create(
+                    wallet=sender_wallet,
+                    transaction=debit_transaction,
+                    amount=-amount,
+                    type="debit",
+                    balance_after=balance_after_debit,
+                )
 
-            # Create ledger entries for credit (recipient)
-            balance_after_credit = recipient_wallet.available_balance + amount
-            LedgerEntry.objects.create(
-                wallet=recipient_wallet,
-                transaction=credit_transaction,
-                amount=amount,
-                type="credit",
-                balance_after=balance_after_credit,
-            )
+                # Create credit ledger entry
+                balance_after_credit = recipient_wallet.available_balance + amount
 
-            # Deduct from sender and add to recipient
-            sender_wallet.deduct_funds(amount)
-            recipient_wallet.credit_funds(amount)
+                LedgerEntry.objects.create(
+                    wallet=recipient_wallet,
+                    transaction=credit_transaction,
+                    amount=amount,
+                    type="credit",
+                    balance_after=balance_after_credit,
+                )
 
-            # Mark transactions as done
-            debit_transaction.status = TransactionStatus.DONE
-            credit_transaction.status = TransactionStatus.DONE
-            debit_transaction.processed_at = timezone.now()
-            credit_transaction.processed_at = timezone.now()
-            debit_transaction.save()
-            credit_transaction.save()
+                # Update wallet balances
+                sender_wallet.deduct_funds(amount)
+                recipient_wallet.credit_funds(amount)
+
+                # 1Complete both transactions
+                processed_at = timezone.now()
+
+                debit_transaction.status = TransactionStatus.DONE
+                debit_transaction.processed_at = processed_at
+
+                credit_transaction.status = TransactionStatus.DONE
+                credit_transaction.processed_at = processed_at
+
+                debit_transaction.save(update_fields=["status", "processed_at"])
+                credit_transaction.save(update_fields=["status", "processed_at"])
+
+        except IntegrityError:
+            # The atomic block has rolled back.
+            # Check whether another concurrent request created this transfer.
+            if idempotency_key:
+                existing_response = self.get_idempotent_response(
+                    idempotency_key,
+                    fingerprint,
+                )
+
+                if existing_response:
+                    return existing_response
+
+            # If it wasn't an idempotency collision, propagate the error.
+            raise
 
         return Response(
             TransactionSerializer(debit_transaction).data,
             status=status.HTTP_201_CREATED,
+        )
+
+    def get_idempotent_response(self, idempotency_key, fingerprint):
+        existing = Transaction.objects.filter(
+            external_id=idempotency_key,
+            type=TransactionType.TRANSFER,
+            related_transaction_id__isnull=True,
+        ).first()
+
+        if not existing:
+            return None
+
+        # Prevent reusing the same key for a different transfer.
+        if existing.request_fingerprint != fingerprint:
+            return Response(
+                {"error": "Idempotency key already used for a different request"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if existing.is_terminal():
+            return Response(
+                TransactionSerializer(existing).data,
+                status=status.HTTP_200_OK,
+            )
+
+        return Response(
+            {"error": "Transfer already in progress"},
+            status=status.HTTP_409_CONFLICT,
         )
 
 

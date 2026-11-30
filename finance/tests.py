@@ -1,7 +1,9 @@
 import json
 from decimal import Decimal
 
+from django.db import transaction
 from django.test import TestCase
+from django.utils import timezone
 
 from authentication.models import User
 from finance.utils import generate_signature
@@ -467,137 +469,157 @@ class WithdrawalAPITestCase(TestCase):
 
 
 class ConcurrencyTestCase(TestCase):
-    """Test concurrent operations and negative balance prevention."""
+    """Test transfer balance consistency and negative balance prevention."""
 
     def setUp(self):
-        """Set up test users and wallets."""
         self.sender = User.objects.create_user(
-            username="sender", password="password", email="sender@example.com"
+            username="sender",
+            password="password",
+            email="sender@example.com",
         )
         self.recipient = User.objects.create_user(
-            username="recipient", password="password", email="recipient@example.com"
+            username="recipient",
+            password="password",
+            email="recipient@example.com",
         )
-
-        # Get JWT token for sender
-        login_response = self.client.post(
-            "/api/v1/auth/login/",
-            json.dumps({"user_id": self.sender.id}),
-            content_type="application/json",
-        )
-        self.assertEqual(login_response.status_code, 200)
-        self.token = login_response.data["access"]
 
         self.sender_wallet = Wallet.objects.create(
-            user=self.sender, currency="USD", available_balance=Decimal("100.00")
+            user=self.sender,
+            currency="USD",
+            available_balance=Decimal("100.00"),
         )
         self.recipient_wallet = Wallet.objects.create(
-            user=self.recipient, currency="USD", available_balance=Decimal("0.00")
+            user=self.recipient,
+            currency="USD",
+            available_balance=Decimal("0.00"),
         )
 
     def test_concurrent_transfers_no_negative_balance(self):
-        """Test that concurrent transfers don't result in negative balances."""
-        from django.db import transaction
-        from django.utils import timezone
+        """
+        Simulate multiple transfers inside one atomic operation.
 
-        from finance.models import (
-            LedgerEntry,
-            Transaction,
-            TransactionStatus,
-            TransactionType,
-            Wallet,
-        )
+        This verifies that balances never become negative and that
+        debit/credit transactions and ledger entries are consistent.
+        """
+        transfer_amount = Decimal("10.00")
+        number_of_transfers = 10
 
-        # Since Django test framework doesn't handle threading well,
-        # we'll run transfers sequentially but test the atomic transaction logic
         with transaction.atomic():
-            # Lock wallets in consistent order to prevent deadlocks
-            sender_id = self.sender.id
-            recipient_id_for_lock = self.recipient.id
+            # Lock wallets in a consistent order to avoid deadlocks.
+            wallets = {}
 
-            if sender_id > recipient_id_for_lock:
-                sender_id, recipient_id_for_lock = recipient_id_for_lock, sender_id
-
-            # Lock both wallets
-            sender_wallet = Wallet.objects.from_user(
-                user_id=sender_id, currency="USD", use_lock=True
-            )
-            recipient_wallet = Wallet.objects.from_user(
-                user_id=recipient_id_for_lock, currency="USD", use_lock=True
-            )
-
-            # Perform multiple transfers sequentially (simulating concurrent requests)
-            # Each transfer deducts $10 from sender and adds $10 to recipient
-            for i in range(10):
-                # Check balance before each transfer
-                self.assertGreaterEqual(
-                    sender_wallet.available_balance, Decimal("10.00")
+            for user_id in sorted([self.sender.id, self.recipient.id]):
+                wallets[user_id] = Wallet.objects.from_user(
+                    user_id=user_id,
+                    currency="USD",
+                    use_lock=True,
                 )
 
-                # Create debit transaction
+            # Restore the correct sender/recipient roles after sorting.
+            sender_wallet = wallets[self.sender.id]
+            recipient_wallet = wallets[self.recipient.id]
+
+            for i in range(number_of_transfers):
+                sender_wallet.refresh_from_db()
+
+                self.assertGreaterEqual(
+                    sender_wallet.available_balance,
+                    transfer_amount,
+                )
+
+                # Create the primary (debit) transaction.
                 debit_transaction = Transaction.objects.create(
                     type=TransactionType.TRANSFER,
                     status=TransactionStatus.PENDING,
-                    amount=Decimal("10.00"),
+                    amount=transfer_amount,
                     currency="USD",
                     external_id=f"concurrent_{i}_{self.sender.id}",
                 )
 
-                # Create credit transaction
+                # Create the related credit transaction.
+                # It must NOT reuse the debit transaction's external_id.
                 credit_transaction = Transaction.objects.create(
                     type=TransactionType.TRANSFER,
                     status=TransactionStatus.PENDING,
-                    amount=Decimal("10.00"),
+                    amount=transfer_amount,
                     currency="USD",
-                    external_id=f"concurrent_{i}_{self.sender.id}",
+                    external_id=None,
                     related_transaction_id=debit_transaction,
                 )
 
-                # Create ledger entries for debit (sender)
-                balance_after_debit = sender_wallet.available_balance - Decimal("10.00")
+                # Record debit ledger entry.
+                balance_after_debit = sender_wallet.available_balance - transfer_amount
+
                 LedgerEntry.objects.create(
                     wallet=sender_wallet,
                     transaction=debit_transaction,
-                    amount=-Decimal("10.00"),
+                    amount=-transfer_amount,
                     type="debit",
                     balance_after=balance_after_debit,
                 )
 
-                # Create ledger entries for credit (recipient)
-                balance_after_credit = recipient_wallet.available_balance + Decimal(
-                    "10.00"
+                # Record credit ledger entry.
+                balance_after_credit = (
+                    recipient_wallet.available_balance + transfer_amount
                 )
+
                 LedgerEntry.objects.create(
                     wallet=recipient_wallet,
                     transaction=credit_transaction,
-                    amount=Decimal("10.00"),
+                    amount=transfer_amount,
                     type="credit",
                     balance_after=balance_after_credit,
                 )
 
-                # Update balances
-                sender_wallet.deduct_funds(Decimal("10.00"))
-                recipient_wallet.credit_funds(Decimal("10.00"))
+                # Update wallet balances.
+                sender_wallet.deduct_funds(transfer_amount)
+                recipient_wallet.credit_funds(transfer_amount)
 
-                # Mark transactions as done
+                # Mark both transactions as completed.
+                processed_at = timezone.now()
+
                 debit_transaction.status = TransactionStatus.DONE
-                credit_transaction.status = TransactionStatus.DONE
-                debit_transaction.processed_at = timezone.now()
-                credit_transaction.processed_at = timezone.now()
-                debit_transaction.save()
-                credit_transaction.save()
+                debit_transaction.processed_at = processed_at
+                debit_transaction.save(update_fields=["status", "processed_at"])
 
-        # Verify final balances
+                credit_transaction.status = TransactionStatus.DONE
+                credit_transaction.processed_at = processed_at
+                credit_transaction.save(update_fields=["status", "processed_at"])
+
+        # Verify final wallet balances.
         self.sender_wallet.refresh_from_db()
         self.recipient_wallet.refresh_from_db()
 
-        # Sender should have no balance (all sent)
-        self.assertEqual(self.sender_wallet.available_balance, Decimal("0.00"))
-
-        # Recipient should have all received (100 total)
-        self.assertEqual(self.recipient_wallet.available_balance, Decimal("100.00"))
-
-        # Verify all transactions completed
-        transactions = Transaction.objects.filter(
-            type=TransactionType.TRANSFER, status=TransactionStatus.DONE
+        self.assertEqual(
+            self.sender_wallet.available_balance,
+            Decimal("0.00"),
         )
-        self.assertEqual(transactions.count(), 20)  # 10 from each side
+        self.assertEqual(
+            self.recipient_wallet.available_balance,
+            Decimal("100.00"),
+        )
+
+        # Verify all 10 debit and 10 credit transactions completed.
+        transactions = Transaction.objects.filter(
+            type=TransactionType.TRANSFER,
+            status=TransactionStatus.DONE,
+        )
+
+        self.assertEqual(transactions.count(), 20)
+
+        # Verify ledger entries.
+        ledger_entries = LedgerEntry.objects.filter(
+            transaction__type=TransactionType.TRANSFER,
+        )
+
+        self.assertEqual(ledger_entries.count(), 20)
+
+        # Verify no wallet has a negative balance.
+        self.assertGreaterEqual(
+            self.sender_wallet.available_balance,
+            Decimal("0.00"),
+        )
+        self.assertGreaterEqual(
+            self.recipient_wallet.available_balance,
+            Decimal("0.00"),
+        )

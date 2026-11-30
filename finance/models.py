@@ -115,6 +115,11 @@ class Transaction(models.Model):
         null=True,
         help_text="External ID from payment gateway (for deposits/withdrawals)",
     )
+    request_fingerprint = models.CharField(
+        max_length=64,
+        null=True,
+        blank=True,
+    )  # The signature
     created_at = models.DateTimeField(
         auto_now_add=True, help_text="When the transaction was created"
     )
