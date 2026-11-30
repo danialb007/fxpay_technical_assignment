@@ -151,3 +151,5 @@ MAILERS = {
 
 # Set user model to our custom one
 AUTH_USER_MODEL = "authentication.User"
+
+PAYMENT_GATEWAY_SECRET = env("PAYMENT_GATEWAY_SECRET")

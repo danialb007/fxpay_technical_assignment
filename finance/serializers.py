@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from .models import LedgerEntry, Transaction, Wallet
@@ -63,4 +65,21 @@ class TransferRequestSerializer(serializers.Serializer):
     )
     currency = serializers.CharField(
         max_length=3, required=True, help_text="Currency code"
+    )
+
+
+class DepositRequestSerializer(serializers.Serializer):
+    user_id = serializers.IntegerField(help_text="User ID to credit")
+    amount = serializers.DecimalField(
+        max_digits=19,
+        decimal_places=2,
+        required=True,
+        min_value=Decimal("0.01"),
+        help_text="Deposit amount",
+    )
+    currency = serializers.CharField(
+        max_length=3, required=True, help_text="Currency code"
+    )
+    external_id = serializers.CharField(
+        max_length=255, required=True, help_text="Unique external ID for idempotency"
     )

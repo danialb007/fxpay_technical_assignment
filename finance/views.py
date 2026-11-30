@@ -7,9 +7,11 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from authentication.models import User
+from finance.utils import generate_signature
 
 from .models import LedgerEntry, Transaction, TransactionStatus, TransactionType, Wallet
 from .serializers import (
+    DepositRequestSerializer,
     LedgerEntrySerializer,
     TransactionSerializer,
     TransferRequestSerializer,
@@ -88,7 +90,7 @@ class TransferView(viewsets.GenericViewSet):
             try:
                 # Try to find existing transaction with this idempotency key
                 existing_transaction = Transaction.objects.get(
-                    external_id=idempotency_key, type=TransactionType.TRANSFER
+                    external_id=idempotency_key, type=TransactionType.DEPOSIT
                 )
                 if existing_transaction.is_terminal():
                     return Response(
@@ -98,7 +100,7 @@ class TransferView(viewsets.GenericViewSet):
                 else:
                     # Transaction is in progress, return conflict
                     return Response(
-                        {"error": "Transfer already in progress"},
+                        {"error": "Deposit already in progress"},
                         status=status.HTTP_409_CONFLICT,
                     )
             except Transaction.DoesNotExist:
@@ -185,10 +187,115 @@ class TransferView(viewsets.GenericViewSet):
         )
 
 
-class WebhookView(viewsets.GenericViewSet):
+class WebhookView(viewsets.ViewSet):
+    """ViewSet for handling payment gateway webhooks."""
+
+    # Webhooks are called from external payment gateways, not authenticated users
+    # Authentication is done via HMAC signature verification
+    permission_classes = []
+
     @action(detail=False, methods=["post"])
     def deposit(self, request):
-        return Response()
+        """
+        Handle deposit webhooks from payment gateway.
+        Verifies HMAC-SHA256 signature and processes deposits atomically.
+        """
+        serializer = DepositRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": "Invalid request data"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        user_id = serializer.validated_data["user_id"]
+        amount = serializer.validated_data["amount"]
+        currency = serializer.validated_data["currency"]
+        external_id = serializer.validated_data["external_id"]
+
+        # Verify HMAC-SHA256 signature
+        signature = request.headers.get("X-Payment-Signature")
+        if not signature:
+            return Response(
+                {"error": "Missing signature"}, status=status.HTTP_401_UNAUTHORIZED
+            )
+
+        if not self._verify_signature(request.data, signature):
+            return Response(
+                {"error": "Invalid signature"}, status=status.HTTP_401_UNAUTHORIZED
+            )
+
+        # Use idempotency to prevent duplicate processing
+        try:
+            # Try to find existing transaction with this external_id
+            existing_transaction = Transaction.objects.get(
+                external_id=external_id, type=TransactionType.DEPOSIT
+            )
+            if existing_transaction.is_terminal():
+                # Return existing transaction data
+                return Response(
+                    TransactionSerializer(existing_transaction).data,
+                    status=status.HTTP_200_OK,
+                )
+            else:
+                # Transaction is in progress, return conflict
+                return Response(
+                    {"error": "Deposit already in progress"},
+                    status=status.HTTP_409_CONFLICT,
+                )
+        except Transaction.DoesNotExist:
+            pass
+
+        try:
+            User.objects.get(id=user_id)
+        except ObjectDoesNotExist:
+            return Response(
+                {"error": "User not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+
+        with transaction.atomic():
+            wallet = Wallet.objects.from_user(user_id=user_id, currency=currency)
+
+            # Create transaction
+            transaction_obj = Transaction.objects.create(
+                type=TransactionType.DEPOSIT,
+                status=TransactionStatus.PENDING,
+                amount=amount,
+                currency=currency,
+                external_id=external_id,
+            )
+
+            # Create ledger entry
+            new_balance = wallet.available_balance + amount
+            LedgerEntry.objects.create(
+                wallet=wallet,
+                transaction=transaction_obj,
+                amount=amount,
+                type="credit",
+                balance_after=new_balance,
+            )
+
+            # Credit the wallet
+            wallet.credit_funds(amount)
+
+            # Mark transaction as done
+            transaction_obj.status = TransactionStatus.DONE
+            transaction_obj.processed_at = timezone.now()
+            transaction_obj.save()
+
+        return Response(
+            TransactionSerializer(transaction_obj).data, status=status.HTTP_201_CREATED
+        )
+
+    def _verify_signature(self, data, signature):
+        """
+        Verify HMAC-SHA256 signature.
+        In production, this should use a properly configured secret key.
+        """
+        import hmac
+
+        expected_signature = generate_signature(data)
+
+        # Compare signatures (constant-time comparison to prevent timing attacks)
+        return hmac.compare_digest(expected_signature, signature)
 
 
 class WithdrawalView(viewsets.GenericViewSet):
