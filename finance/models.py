@@ -139,6 +139,12 @@ class Transaction(models.Model):
         verbose_name = "transaction"
         verbose_name_plural = "transactions"
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["external_id", "type"],
+                name="unique_external_id_for_type",
+            )
+        ]
 
     def __str__(self):
         return f"{self.type} - {self.status} - {self.amount} {self.currency}"

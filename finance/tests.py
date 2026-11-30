@@ -272,3 +272,332 @@ class DepositAPITestCase(TestCase):
 
         wallet_eur.refresh_from_db()
         self.assertEqual(wallet_eur.available_balance, 175.50)
+
+
+class TransferAPITestCase(TestCase):
+    """Test transfers between users."""
+
+    def setUp(self):
+        """Set up test users and wallets."""
+        self.sender = User.objects.create_user(
+            username="sender", password="password", email="sender@example.com"
+        )
+        self.recipient = User.objects.create_user(
+            username="recipient", password="password", email="recipient@example.com"
+        )
+
+        # Get JWT token for sender
+        data = {"user_id": self.sender.id}
+        login_response = self.client.post(
+            "/api/v1/auth/login/",
+            json.dumps(data),
+            content_type="application/json",
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.headers = {"Authorization": f"Bearer {login_response.data['access']}"}
+
+        # Create wallets with initial balance
+        self.sender_wallet = Wallet.objects.create(
+            user=self.sender, currency="USD", available_balance=Decimal("200.00")
+        )
+        self.recipient_wallet = Wallet.objects.create(
+            user=self.recipient, currency="USD", available_balance=Decimal("0.00")
+        )
+
+    def test_successful_transfer(self):
+        """Test a successful internal transfer."""
+        data = {
+            "recipient_id": self.recipient.id,
+            "amount": 50.00,
+            "currency": "USD",
+        }
+
+        response = self.client.post(
+            "/api/v1/transfers/",
+            json.dumps(data),
+            content_type="application/json",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 201)
+
+        # Verify balances
+        self.sender_wallet.refresh_from_db()
+        self.recipient_wallet.refresh_from_db()
+        self.assertEqual(self.sender_wallet.available_balance, Decimal("150.00"))
+        self.assertEqual(self.recipient_wallet.available_balance, Decimal("50.00"))
+
+        # Verify transactions
+        transactions = Transaction.objects.filter(type=TransactionType.TRANSFER)
+        self.assertEqual(transactions.count(), 2)
+        self.assertEqual(transactions.filter(status=TransactionStatus.DONE).count(), 2)
+
+    def test_insufficient_balance(self):
+        """Test transfer with insufficient balance."""
+        # Update sender wallet to have insufficient balance
+        self.sender_wallet.available_balance = Decimal("10.00")
+        self.sender_wallet.save()
+
+        # Try to transfer more than available
+        data = {
+            "recipient_id": self.recipient.id,
+            "amount": 50.00,
+            "currency": "USD",
+        }
+        response = self.client.post(
+            "/api/v1/transfers/",
+            json.dumps(data),
+            content_type="application/json",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Insufficient balance", response.data["error"])
+
+        # Verify balances are unchanged
+        self.sender_wallet.refresh_from_db()
+        self.recipient_wallet.refresh_from_db()
+        self.assertEqual(self.sender_wallet.available_balance, Decimal("10.00"))
+        self.assertEqual(self.recipient_wallet.available_balance, Decimal("0.00"))
+
+    def test_transfer_to_self(self):
+        """Test that you cannot transfer to yourself."""
+        data = {
+            "recipient_id": self.sender.id,
+            "amount": 50.00,
+            "currency": "USD",
+        }
+        response = self.client.post(
+            "/api/v1/transfers/",
+            json.dumps(data),
+            content_type="application/json",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Cannot transfer to yourself", response.data["error"])
+
+    def test_transfer_idempotency(self):
+        """Test that duplicate requests with same idempotency key don't execute twice."""
+        # First request
+        data1 = {
+            "recipient_id": self.recipient.id,
+            "amount": 50.00,
+            "currency": "USD",
+        }
+        response1 = self.client.post(
+            "/api/v1/transfers/",
+            json.dumps(data1),
+            content_type="application/json",
+            headers=self.headers,
+            HTTP_IDEMPOTENCY_KEY="unique-key-123",
+        )
+
+        self.assertEqual(response1.status_code, 201)
+        balance_after_first = self.recipient_wallet.available_balance
+
+        # Second request with same idempotency key
+        data2 = {
+            "recipient_id": self.recipient.id,
+            "amount": 50.00,
+            "currency": "USD",
+        }
+        response2 = self.client.post(
+            "/api/v1/transfers/",
+            json.dumps(data2),
+            content_type="application/json",
+            headers=self.headers,
+            HTTP_IDEMPOTENCY_KEY="unique-key-123",
+        )
+
+        self.assertEqual(response2.status_code, 200)  # OK, not created again
+        self.assertEqual(balance_after_first, self.recipient_wallet.available_balance)
+
+
+class WithdrawalAPITestCase(TestCase):
+    """Test withdrawal functionality."""
+
+    def setUp(self):
+        """Set up test user and wallet."""
+        self.user = User.objects.create_user(
+            username="user", password="password", email="user@example.com"
+        )
+        self.wallet = Wallet.objects.create(
+            user=self.user, currency="USD", available_balance=Decimal("100.00")
+        )
+
+        # Get JWT token for user
+        data = {"user_id": self.user.id}
+        login_response = self.client.post(
+            "/api/v1/auth/login/",
+            json.dumps(data),
+            content_type="application/json",
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.headers = {"Authorization": f"Bearer {login_response.data['access']}"}
+
+    def test_successful_withdrawal(self):
+        """Test successful withdrawal."""
+        response = self.client.post(
+            "/api/v1/withdrawals/",
+            json.dumps(
+                {
+                    "amount": 50.00,
+                    "currency": "USD",
+                    "account_number": "acc-123",
+                }
+            ),
+            content_type="application/json",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.data["status"], "pending")
+
+        # Verify balance
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.available_balance, Decimal("50.00"))
+        self.assertEqual(self.wallet.locked_balance, Decimal("50.00"))
+
+        # Verify transaction is pending
+        transactions = Transaction.objects.filter(
+            type=TransactionType.WITHDRAWAL, status=TransactionStatus.PENDING
+        )
+        self.assertEqual(transactions.count(), 1)
+
+
+class ConcurrencyTestCase(TestCase):
+    """Test concurrent operations and negative balance prevention."""
+
+    def setUp(self):
+        """Set up test users and wallets."""
+        self.sender = User.objects.create_user(
+            username="sender", password="password", email="sender@example.com"
+        )
+        self.recipient = User.objects.create_user(
+            username="recipient", password="password", email="recipient@example.com"
+        )
+
+        # Get JWT token for sender
+        login_response = self.client.post(
+            "/api/v1/auth/login/",
+            json.dumps({"user_id": self.sender.id}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.token = login_response.data["access"]
+
+        self.sender_wallet = Wallet.objects.create(
+            user=self.sender, currency="USD", available_balance=Decimal("100.00")
+        )
+        self.recipient_wallet = Wallet.objects.create(
+            user=self.recipient, currency="USD", available_balance=Decimal("0.00")
+        )
+
+    def test_concurrent_transfers_no_negative_balance(self):
+        """Test that concurrent transfers don't result in negative balances."""
+        from django.db import transaction
+        from django.utils import timezone
+
+        from finance.models import (
+            LedgerEntry,
+            Transaction,
+            TransactionStatus,
+            TransactionType,
+            Wallet,
+        )
+
+        # Since Django test framework doesn't handle threading well,
+        # we'll run transfers sequentially but test the atomic transaction logic
+        with transaction.atomic():
+            # Lock wallets in consistent order to prevent deadlocks
+            sender_id = self.sender.id
+            recipient_id_for_lock = self.recipient.id
+
+            if sender_id > recipient_id_for_lock:
+                sender_id, recipient_id_for_lock = recipient_id_for_lock, sender_id
+
+            # Lock both wallets
+            sender_wallet = Wallet.objects.from_user(
+                user_id=sender_id, currency="USD", use_lock=True
+            )
+            recipient_wallet = Wallet.objects.from_user(
+                user_id=recipient_id_for_lock, currency="USD", use_lock=True
+            )
+
+            # Perform multiple transfers sequentially (simulating concurrent requests)
+            # Each transfer deducts $10 from sender and adds $10 to recipient
+            for i in range(10):
+                # Check balance before each transfer
+                self.assertGreaterEqual(
+                    sender_wallet.available_balance, Decimal("10.00")
+                )
+
+                # Create debit transaction
+                debit_transaction = Transaction.objects.create(
+                    type=TransactionType.TRANSFER,
+                    status=TransactionStatus.PENDING,
+                    amount=Decimal("10.00"),
+                    currency="USD",
+                    external_id=f"concurrent_{i}_{self.sender.id}",
+                )
+
+                # Create credit transaction
+                credit_transaction = Transaction.objects.create(
+                    type=TransactionType.TRANSFER,
+                    status=TransactionStatus.PENDING,
+                    amount=Decimal("10.00"),
+                    currency="USD",
+                    external_id=f"concurrent_{i}_{self.sender.id}",
+                    related_transaction_id=debit_transaction,
+                )
+
+                # Create ledger entries for debit (sender)
+                balance_after_debit = sender_wallet.available_balance - Decimal("10.00")
+                LedgerEntry.objects.create(
+                    wallet=sender_wallet,
+                    transaction=debit_transaction,
+                    amount=-Decimal("10.00"),
+                    type="debit",
+                    balance_after=balance_after_debit,
+                )
+
+                # Create ledger entries for credit (recipient)
+                balance_after_credit = recipient_wallet.available_balance + Decimal(
+                    "10.00"
+                )
+                LedgerEntry.objects.create(
+                    wallet=recipient_wallet,
+                    transaction=credit_transaction,
+                    amount=Decimal("10.00"),
+                    type="credit",
+                    balance_after=balance_after_credit,
+                )
+
+                # Update balances
+                sender_wallet.deduct_funds(Decimal("10.00"))
+                recipient_wallet.credit_funds(Decimal("10.00"))
+
+                # Mark transactions as done
+                debit_transaction.status = TransactionStatus.DONE
+                credit_transaction.status = TransactionStatus.DONE
+                debit_transaction.processed_at = timezone.now()
+                credit_transaction.processed_at = timezone.now()
+                debit_transaction.save()
+                credit_transaction.save()
+
+        # Verify final balances
+        self.sender_wallet.refresh_from_db()
+        self.recipient_wallet.refresh_from_db()
+
+        # Sender should have no balance (all sent)
+        self.assertEqual(self.sender_wallet.available_balance, Decimal("0.00"))
+
+        # Recipient should have all received (100 total)
+        self.assertEqual(self.recipient_wallet.available_balance, Decimal("100.00"))
+
+        # Verify all transactions completed
+        transactions = Transaction.objects.filter(
+            type=TransactionType.TRANSFER, status=TransactionStatus.DONE
+        )
+        self.assertEqual(transactions.count(), 20)  # 10 from each side

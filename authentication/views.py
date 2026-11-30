@@ -1,4 +1,6 @@
-from rest_framework import permissions, response, viewsets
+from django.core.exceptions import ObjectDoesNotExist
+from rest_framework import permissions, status, viewsets
+from rest_framework.response import Response
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.serializers import (
     TokenObtainPairSerializer,
@@ -23,11 +25,18 @@ class LoginView(viewsets.ViewSet):
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        user = User.objects.first()
+        user_id = serializer.validated_data["user_id"]
+
+        try:
+            user = User.objects.get(id=user_id)
+        except ObjectDoesNotExist:
+            return Response(
+                {"error": "User not found"}, status=status.HTTP_404_NOT_FOUND
+            )
 
         token = TokenObtainPairSerializer.get_token(user)
 
-        return response.Response(
+        return Response(
             {
                 "access": str(token.access_token),
                 "refresh": str(token),
@@ -51,4 +60,4 @@ class TokenRefreshView(viewsets.ViewSet):
         except TokenError as e:
             raise InvalidToken(e.args[0])
 
-        return response.Response(serializer.validated_data)
+        return Response(serializer.validated_data)

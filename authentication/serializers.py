@@ -39,10 +39,4 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    user_id = serializers.CharField(read_only=True)
-    phone = serializers.CharField(write_only=True)
-
-    def validate_phone(self, value: str):
-        # if not value.startswith("09"):
-        #     raise serializers.ValidationError("Invalid phone number")
-        return value
+    user_id = serializers.IntegerField()

@@ -66,6 +66,10 @@ class TransferRequestSerializer(serializers.Serializer):
     currency = serializers.CharField(
         max_length=3, required=True, help_text="Currency code"
     )
+    external_id = serializers.CharField(
+        max_length=255, required=False, allow_blank=True,
+        help_text="Optional idempotency key"
+    )
 
 
 class DepositRequestSerializer(serializers.Serializer):
@@ -82,4 +86,16 @@ class DepositRequestSerializer(serializers.Serializer):
     )
     external_id = serializers.CharField(
         max_length=255, required=True, help_text="Unique external ID for idempotency"
+    )
+
+
+class WithdrawalRequestSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(
+        max_digits=19, decimal_places=2, required=True, help_text="Withdrawal amount"
+    )
+    currency = serializers.CharField(
+        max_length=3, required=True, help_text="Currency code"
+    )
+    account_number = serializers.CharField(
+        max_length=255, required=True, help_text="Recipient account number"
     )

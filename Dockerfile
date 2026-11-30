@@ -1,4 +1,3 @@
-
 # Builder
 FROM docker.arvancloud.ir/python:3.12-slim AS builder
 
