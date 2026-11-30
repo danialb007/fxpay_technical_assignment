@@ -1,0 +1,43 @@
+services:
+  db:
+    image: docker.arvancloud.ir/postgres:18
+    environment:
+      - POSTGRES_DB=db
+      - POSTGRES_USER=db
+      - POSTGRES_PASSWORD=db
+    
+    # Starting from postgres 18+
+    # it is recommended to mount to `/var/lib/postgresql` instead of `/var/lib/postgresql/data`.
+    # See: https://github.com/docker-library/postgres/issues/37
+    volumes:
+      - pg:/var/lib/postgresql
+      - ./postgres_entrypoint.sh:/docker-entrypoint-initdb.d/postgres_entrypoint.sh
+    
+    # We expose port incase we need to run the backend service
+    # outside of docker. for testing purposes.
+    ports:
+      - "5432:5432"
+
+  rabbitmq:
+    image: docker.arvancloud.ir/rabbitmq:4-management
+    container_name: rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+  
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+
+volumes:
+  pg:
+  rabbitmq_data:

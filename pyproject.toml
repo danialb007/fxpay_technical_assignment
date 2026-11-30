@@ -1,0 +1,25 @@
+[project]
+name = "fxpay-technical-assignment"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Danial", email = "Danialborzoee@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "celery>=5.7.0",
+    "django>=6.1.3",
+    "django-celery-beat>=2.1.0",
+    "django-cors-headers>=4.9.0",
+    "django-environ>=0.14.0",
+    "djangorestframework>=3.18.3",
+    "djangorestframework-simplejwt>=5.5.1",
+    "drf-spectacular>=0.30.0",
+    "psycopg2-binary>=2.9.13",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "core.settings"
+python_files = "tests.py test_*.py *_tests.py"
