@@ -1,6 +1,9 @@
 from rest_framework import permissions, response, viewsets
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
-from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.serializers import (
+    TokenObtainPairSerializer,
+    TokenRefreshSerializer,
+)
 
 from authentication.models import User
 from authentication.serializers import LoginSerializer, UserSerializer
@@ -16,12 +19,24 @@ class LoginView(viewsets.ViewSet):
     permission_classes = [permissions.AllowAny]
 
     def create(self, request):
+        """Returns jwt for the first user. easier for testing purposes."""
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        user, _ = User.objects.update_or_create()
+        user = User.objects.first()
 
-        return response.Response({"user_id": user.pk})
+        token = TokenObtainPairSerializer.get_token(user)
+
+        return response.Response(
+            {
+                "access": str(token.access_token),
+                "refresh": str(token),
+                "user": UserSerializer(
+                    user,
+                    context={"request": request},
+                ).data,
+            }
+        )
 
 
 class TokenRefreshView(viewsets.ViewSet):

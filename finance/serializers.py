@@ -1,0 +1,66 @@
+from rest_framework import serializers
+
+from .models import LedgerEntry, Transaction, Wallet
+
+
+class WalletSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Wallet
+        fields = [
+            "id",
+            "user",
+            "currency",
+            "available_balance",
+            "locked_balance",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "user",
+            "available_balance",
+            "locked_balance",
+            "created_at",
+        ]
+
+
+class TransactionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Transaction
+        fields = [
+            "id",
+            "type",
+            "status",
+            "amount",
+            "currency",
+            "external_id",
+            "created_at",
+            "processed_at",
+        ]
+        read_only_fields = ["id", "created_at", "processed_at"]
+
+
+class LedgerEntrySerializer(serializers.ModelSerializer):
+    wallet = WalletSerializer(read_only=True)
+
+    class Meta:
+        model = LedgerEntry
+        fields = [
+            "id",
+            "wallet",
+            "transaction",
+            "amount",
+            "type",
+            "balance_after",
+            "created_at",
+        ]
+        read_only_fields = ["id", "balance_after", "created_at"]
+
+
+class TransferRequestSerializer(serializers.Serializer):
+    recipient_id = serializers.IntegerField(help_text="Recipient user ID")
+    amount = serializers.DecimalField(
+        max_digits=19, decimal_places=2, required=True, help_text="Transfer amount"
+    )
+    currency = serializers.CharField(
+        max_length=3, required=True, help_text="Currency code"
+    )
