@@ -28,7 +28,6 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     netcat-traditional \
-    supervisor \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
@@ -39,8 +38,6 @@ COPY --from=builder /app /app
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
-
-COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
 RUN chmod +x /app/entrypoint.sh
 

@@ -10,6 +10,12 @@ from .models import LedgerEntry, Transaction, TransactionStatus, Wallet
 logger = logging.getLogger(__name__)
 
 
+@shared_task
+def test_worker():
+    print("Celery worker is running!")
+    return "success"
+
+
 @shared_task(bind=True, max_retries=3)
 def process_withdrawal(
     self, wallet_id, transaction_id, account_number, amount, currency

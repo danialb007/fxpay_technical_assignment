@@ -19,25 +19,41 @@ services:
       - "5432:5432"
 
   rabbitmq:
-    image: docker.arvancloud.ir/rabbitmq:4-management
-    container_name: rabbitmq
-    restart: unless-stopped
+    image: docker.arvancloud.ir/rabbitmq:3-management
     ports:
       - "5672:5672"
       - "15672:15672"
-    environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_running"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  celery:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: uv run celery -A core worker -l info
+    env_file:
+      - .env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      db:
+        condition: service_started
+    restart: unless-stopped
   
   backend:
     build:
       context: .
       dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_started
+    env_file:
+      - .env
     ports:
       - "8000:8000"
 
 volumes:
   pg:
-  rabbitmq_data:
